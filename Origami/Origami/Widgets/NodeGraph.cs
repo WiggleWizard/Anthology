@@ -205,6 +205,12 @@ public sealed class GraphNode
     /// </summary>
     public List<GraphNodeRow> Rows = new();
 
+    /// <summary>
+    /// Lays the port rows out below the body instead of above it, for a node whose outputs read as
+    /// what follows its content (a dialogue's choices under its text).
+    /// </summary>
+    public bool PortsBelowBody;
+
     /// <summary>Shows a chevron in the header that raises <c>OnNodeToggleCollapsed</c>.</summary>
     public bool Collapsible;
 
@@ -478,7 +484,7 @@ public sealed class NodeGraphBuilder
         var m = _theme.Metrics;
         // Node cards reuse the shared metrics; only graph-specific values come from the Graph* fields.
         _headerH = m.HeaderHeight; _portRowH = m.RowHeight;
-        _nodeRounding = m.Rounding; _titleFont = m.FontSize; _portFont = m.FontSizeSmall;
+        _nodeRounding = m.Rounding; _titleFont = m.FontSize * _titleFontScale; _portFont = m.FontSizeSmall;
         _portDotR = m.GraphPortRadius; _gridSpacing = m.GraphGridSpacing; _wireThick = m.GraphWireThickness;
         _minZoom = m.GraphMinZoom; _maxZoom = m.GraphMaxZoom; _lodFull = m.GraphLodFull; _lodHeader = m.GraphLodHeader;
     }
@@ -506,6 +512,7 @@ public sealed class NodeGraphBuilder
     private bool _arrows;
     private WireStyle _wireStyle = WireStyle.Straight;
     private NodeTitleAlignment _titleAlignment = NodeTitleAlignment.Left;
+    private float _titleFontScale = 1f;
     private bool _showMinimap;
     private float _minimapW = 190f, _minimapH = 120f;
 
@@ -581,6 +588,8 @@ public sealed class NodeGraphBuilder
     public NodeGraphBuilder Wires(WireStyle style) { _wireStyle = style; return this; }
     /// <summary>Where node titles sit across their headers: at the left (the default) or centred on the card.</summary>
     public NodeGraphBuilder TitleAlignment(NodeTitleAlignment alignment) { _titleAlignment = alignment; return this; }
+    /// <summary>Scales node and group titles against the theme's base font size (1 is the default).</summary>
+    public NodeGraphBuilder TitleFontScale(float scale) { _titleFontScale = scale; return this; }
     /// <summary>Show a minimap in the corner. Click or drag it to move the view.</summary>
     public NodeGraphBuilder Minimap(bool show = true, float width = 190f, float height = 120f)
     { _showMinimap = show; _minimapW = width; _minimapH = height; return this; }
@@ -1209,11 +1218,14 @@ public sealed class NodeGraphBuilder
             bucket.RemoveAt(k);
         }
 
+        float rowsTop = pos.Y + _headerH + BodyPadTop;
+        if (n.PortsBelowBody && n.HasBody) rowsTop += n.BodyExtent;
+
         var ports = new List<PortSlot>(left.Count + right.Count + top.Count + bottom.Count + headerSlots.Count);
         for (int i = 0; i < left.Count; i++)
-            ports.Add(Slot(left[i], PortSide.Left, new Float2(pos.X, pos.Y + _headerH + BodyPadTop + (i + 0.5f) * _portRowH)));
+            ports.Add(Slot(left[i], PortSide.Left, new Float2(pos.X, rowsTop + (i + 0.5f) * _portRowH)));
         for (int i = 0; i < right.Count; i++)
-            ports.Add(Slot(right[i], PortSide.Right, new Float2(pos.X + w, pos.Y + _headerH + BodyPadTop + (i + 0.5f) * _portRowH)));
+            ports.Add(Slot(right[i], PortSide.Right, new Float2(pos.X + w, rowsTop + (i + 0.5f) * _portRowH)));
         for (int i = 0; i < top.Count; i++)
             ports.Add(Slot(top[i], PortSide.Top, new Float2(pos.X + (i + 0.5f) * (w / top.Count), pos.Y)));
         for (int i = 0; i < bottom.Count; i++)
@@ -1350,14 +1362,28 @@ public sealed class NodeGraphBuilder
             if (detail == Detail.Full && !node.Folded && font != null)
             {
                 int rows = Math.Max(l.LeftCount, l.RightCount);
+                bool bodyFirst = node.PortsBelowBody && node.HasBody;
+
+                // The last section of the card carries the bottom padding.
+                bool rowsLast = !node.HasBody || bodyFirst;
+                float rowsPadBottom = 0f;
+                if (rowsLast) rowsPadBottom = BodyPadBottom;
+
+                if (bodyFirst)
+                {
+                    float bodyMargin = BodyPadBottom;
+                    if (rows > 0) bodyMargin = 0f;
+                    DrawBodyHost(bodyMargin);
+                }
+
                 if (rows > 0)
-                    // With a custom body below, the rows take exactly their own height rather than
+                    // With a custom body beside them, the rows take exactly their own height rather than
                     // stretching, so the body keeps the space the layout reserved for it.
                     using (_paper.Column("body").Width(UnitValue.Percentage(100))
                         .Height(node.HasBody
-                            ? BodyPadTop + rows * _portRowH
+                            ? BodyPadTop + rows * _portRowH + rowsPadBottom
                             : UnitValue.Stretch())
-                        .Padding(0, 0, BodyPadTop, node.HasBody ? 0 : BodyPadBottom).IsNotInteractable().Enter())
+                        .Padding(0, 0, BodyPadTop, rowsPadBottom).IsNotInteractable().Enter())
                         for (int i = 0; i < rows; i++)
                             using (_paper.Row("row", i).Width(UnitValue.Percentage(100)).Height(_portRowH).Enter())
                             {
@@ -1386,14 +1412,18 @@ public sealed class NodeGraphBuilder
                                     .TextColor(portLabelCol).Alignment(TextAlignment.MiddleRight).TextTruncate();
                             }
 
-                if (node.HasBody)
+                if (node.HasBody && !bodyFirst) DrawBodyHost(BodyPadBottom);
+
+                void DrawBodyHost(float marginBottom)
+                {
                     using (_paper.Box("bodyhost").Width(UnitValue.Percentage(100)).Height(node.BodyExtent)
-                        .Margin(0, 0, 0, BodyPadBottom).Enter())
+                        .Margin(0, 0, 0, marginBottom).Enter())
                     {
                         var ctx = new NodeBodyContext(_paper, node, zoom, accent, selected);
                         if (node.Rows.Count > 0) DrawRows(node, ctx);
                         else node.Body!(ctx);
                     }
+                }
             }
 
             // Paper has no per element opacity, so a faded card is the card with the canvas laid over it.
