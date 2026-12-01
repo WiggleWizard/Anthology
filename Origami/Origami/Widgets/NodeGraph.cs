@@ -20,6 +20,15 @@ namespace Prowl.OrigamiUI;
 /// Top/Bottom = vertical flow (behaviour trees, execution stacks).</summary>
 public enum PortSide { Left, Right, Top, Bottom }
 
+/// <summary>How a wire is drawn between its ports and through its reroute points.</summary>
+public enum WireStyle
+{
+    /// <summary>Straight lines, with a short run straight out of each port.</summary>
+    Straight,
+    /// <summary>Smooth curves that leave and enter each port along its side, and pass level through reroute points.</summary>
+    Bezier,
+}
+
 /// <summary>Port glyph. <see cref="Circle"/> = data socket; <see cref="Arrow"/> = execution/flow.</summary>
 public enum PortShape { Circle, Arrow }
 
@@ -448,6 +457,7 @@ public sealed class NodeGraphBuilder
     private float _snapStep;
     private bool _allowSelfConnections;
     private bool _arrows;
+    private WireStyle _wireStyle = WireStyle.Straight;
     private bool _showMinimap;
     private float _minimapW = 190f, _minimapH = 120f;
 
@@ -517,6 +527,9 @@ public sealed class NodeGraphBuilder
     /// Connections leave their port ids empty.
     /// </summary>
     public NodeGraphBuilder Arrows(bool arrows = true) { _arrows = arrows; return this; }
+    /// <summary>How wires are drawn: straight (the default) or as smooth curves. Clicking and marquee
+    /// selection follow the drawn shape. Has no effect on <see cref="Arrows"/> graphs.</summary>
+    public NodeGraphBuilder Wires(WireStyle style) { _wireStyle = style; return this; }
     /// <summary>Show a minimap in the corner. Click or drag it to move the view.</summary>
     public NodeGraphBuilder Minimap(bool show = true, float width = 190f, float height = 120f)
     { _showMinimap = show; _minimapW = width; _minimapH = height; return this; }
@@ -2284,12 +2297,21 @@ public sealed class NodeGraphBuilder
                 : (s.ConnHitValid ? ToC32(_theme.Green.C500, 1f) : ToC32(_theme.Red.C500, 1f));
             // The loose end has no port yet, so it takes the side a port facing the source would have.
             PortSide srcSide = SideOf(ln, st.ConnPort, st.ConnFromOutput);
-            float nub = WireNub * s.Zoom;
             s_wirePts.Clear();
             s_wirePts.Add(a);
-            s_wirePts.Add(a + SideVector(srcSide) * nub);
-            s_wirePts.Add(b + SideVector(Opposite(srcSide)) * nub);
-            s_wirePts.Add(b);
+            if (_wireStyle == WireStyle.Bezier)
+            {
+                // Built in screen space, so the reach is scaled by zoom to match the drawn wires.
+                Float2 dir = SideVector(srcSide);
+                AppendCurve(s_wirePts, a, dir, b, dir, s.Zoom);
+            }
+            else
+            {
+                float nub = WireNub * s.Zoom;
+                s_wirePts.Add(a + SideVector(srcSide) * nub);
+                s_wirePts.Add(b + SideVector(Opposite(srcSide)) * nub);
+                s_wirePts.Add(b);
+            }
             PaintWirePath(canvas, s_wirePts, col, 2.5f);
             canvas.CircleFilled(b.X, b.Y, 4f, col);
         }
@@ -2358,13 +2380,16 @@ public sealed class NodeGraphBuilder
     }
 
     /// <summary>
-    /// The straight lines a wire is drawn as, in graph space: a short nub straight out of each port,
-    /// joined by a line, and through any reroute points in between. Each point carries the index of
-    /// the span it ends, where span k lies between reroute points k-1 and k, so a click on span k
-    /// inserts a point at k.
+    /// The lines a wire is drawn as, in graph space. Straight wires are a short nub straight out of
+    /// each port, joined by a line, through any reroute points in between; curved wires are a cubic
+    /// per span, sampled finely enough to draw, click and select as lines. Each point carries the
+    /// index of the span it ends, where span k lies between reroute points k-1 and k, so a click on
+    /// span k inserts a point at k.
     /// </summary>
-    private static List<(Float2 p, int seg)> WireRoute(Float2 a, IReadOnlyList<Float2> cps, Float2 b, PortSide sideA, PortSide sideB)
+    private List<(Float2 p, int seg)> WireRoute(Float2 a, IReadOnlyList<Float2> cps, Float2 b, PortSide sideA, PortSide sideB)
     {
+        if (_wireStyle == WireStyle.Bezier) return CurvedRoute(a, cps, b, sideA, sideB);
+
         var route = new List<(Float2, int)>(cps.Count + 4)
         {
             (a, 0),
@@ -2374,6 +2399,93 @@ public sealed class NodeGraphBuilder
         route.Add((b + SideVector(sideB) * WireNub, cps.Count));
         route.Add((b, cps.Count));
         return route;
+    }
+
+    // How far a curve's handles reach out of its ends, in graph space: at least enough to leave the
+    // port cleanly, at most enough that a long wire does not balloon.
+    private const float CurveMinReach = 32f;
+    private const float CurveMaxReach = 160f;
+    // Rough length of one sampled piece of a curve, in graph space.
+    private const float CurveStep = 6f;
+
+    // Reused by CurvedRoute so sampling a span allocates nothing beyond the route itself.
+    private static readonly List<Float2> s_curvePts = new();
+
+    // One cubic per span: it leaves the output along its side, enters the input along its side, and
+    // passes through each reroute point level with the output's side, heading the way the wire travels.
+    private static List<(Float2 p, int seg)> CurvedRoute(Float2 a, IReadOnlyList<Float2> cps, Float2 b, PortSide sideA, PortSide sideB)
+    {
+        var route = new List<(Float2, int)>((cps.Count + 1) * 24) { (a, 0) };
+        Float2 axis = SideVector(sideA);
+        Float2 from = a;
+        Float2 fromDir = axis;
+        for (int k = 0; k <= cps.Count; k++)
+        {
+            Float2 to;
+            Float2 toDir;
+            if (k < cps.Count)
+            {
+                to = cps[k];
+                Float2 after = b;
+                if (k + 1 < cps.Count) after = cps[k + 1];
+                toDir = RerouteTangent(from, after, axis);
+            }
+            else
+            {
+                to = b;
+                toDir = -SideVector(sideB);
+            }
+
+            s_curvePts.Clear();
+            AppendCurve(s_curvePts, from, fromDir, to, toDir, 1f);
+            foreach (var p in s_curvePts) route.Add((p, k));
+
+            from = to;
+            fromDir = toDir;
+        }
+        return route;
+    }
+
+    // A reroute point is passed along the output's axis, in whichever direction the wire is travelling.
+    private static Float2 RerouteTangent(Float2 before, Float2 after, Float2 axis)
+    {
+        float along = (after.X - before.X) * axis.X + (after.Y - before.Y) * axis.Y;
+        if (along < 0f) return -axis;
+        return axis;
+    }
+
+    /// <summary>
+    /// Appends a cubic from <paramref name="p0"/>, leaving along <paramref name="d0"/>, to
+    /// <paramref name="p1"/>, arriving along <paramref name="d1"/>, as a run of points that leaves out
+    /// <paramref name="p0"/> itself. <paramref name="scale"/> is the size of one graph unit in the
+    /// space the points are in: 1 in graph space, the zoom in screen space.
+    /// </summary>
+    private static void AppendCurve(List<Float2> pts, Float2 p0, Float2 d0, Float2 p1, Float2 d1, float scale)
+    {
+        float dx = p1.X - p0.X, dy = p1.Y - p0.Y;
+        float dist = MathF.Sqrt(dx * dx + dy * dy);
+        if (dist <= 0.001f) { pts.Add(p1); return; }
+
+        float minReach = CurveMinReach * scale, maxReach = CurveMaxReach * scale;
+        float along = dx * d0.X + dy * d0.Y;
+        float reach;
+        if (along >= 0f)
+            reach = Math.Clamp(MathF.Max(along * 0.5f, dist * 0.25f), minReach, maxReach);
+        else
+            // The far end is behind the start: reach further, so the wire loops round instead of folding back.
+            reach = Math.Clamp(dist * 0.5f, minReach * 2f, maxReach * 1.5f);
+
+        Float2 c0 = p0 + d0 * reach;
+        Float2 c1 = p1 - d1 * reach;
+        int steps = Math.Clamp((int)((dist + reach * 2f) / (CurveStep * scale)), 6, 64);
+        for (int i = 1; i <= steps; i++)
+        {
+            float t = i / (float)steps, u = 1f - t;
+            float w0 = u * u * u, w1 = 3f * u * u * t, w2 = 3f * u * t * t, w3 = t * t * t;
+            pts.Add(new Float2(
+                p0.X * w0 + c0.X * w1 + c1.X * w2 + p1.X * w3,
+                p0.Y * w0 + c0.Y * w1 + c1.Y * w2 + p1.Y * w3));
+        }
     }
 
     private static List<Float2> EffectiveCPs(GraphConnection c, GraphState st)
@@ -2389,7 +2501,7 @@ public sealed class NodeGraphBuilder
     }
 
     // Nearest distance (graph space) from p to the wire, and the segment index of the closest point.
-    private static float WireDistGraph(Float2 a, IReadOnlyList<Float2> cps, Float2 b, PortSide sideA, PortSide sideB, Float2 p, out int seg)
+    private float WireDistGraph(Float2 a, IReadOnlyList<Float2> cps, Float2 b, PortSide sideA, PortSide sideB, Float2 p, out int seg)
     {
         var samples = WireRoute(a, cps, b, sideA, sideB);
         float best = float.MaxValue; seg = 0;

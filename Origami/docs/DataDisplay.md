@@ -224,6 +224,7 @@ Origami.NodeGraph(paper, "graph", 800, 500)
 - `OnNodesMoved(...)`, `OnDeleteSelection(...)`, `OnNodeContext(...)` cover the common edit interactions
 - `Minimap()` shows the nodes, groups and notes in the corner, click or drag it to move the view
 - `SnapToGrid(step)` snaps anything dragged on the canvas (nodes, groups, notes) to the step; wire reroute points move freely
+- `Wires(WireStyle.Bezier)` draws wires as smooth curves instead of straight lines; clicking and marquee selection follow the curve
 - `AllowSelfConnections()` leaves a node wired to itself to the validator
 - `ReadOnly()` shows the graph without letting anything be moved, wired or deleted
 - `InitialView(pan, zoom)` sets where the graph opens, once, the first time that widget id is shown
