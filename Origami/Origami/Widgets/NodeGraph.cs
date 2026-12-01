@@ -217,6 +217,12 @@ public sealed class GraphNode
     /// </summary>
     public bool HeaderOnly;
 
+    /// <summary>
+    /// Double-clicking the header edits the title in place: Enter or Escape or a click away commits it
+    /// through <c>OnNodeRenamed</c>. Double-clicks elsewhere on the card still raise <c>OnNodeDoubleClick</c>.
+    /// </summary>
+    public bool Renamable;
+
     /// <summary>True when the card is drawn as its header alone.</summary>
     internal bool Folded => Collapsed || HeaderOnly;
 
@@ -512,6 +518,7 @@ public sealed class NodeGraphBuilder
     private Action<GraphNode, Float2>? _onNodeContext;
     private Action<IReadOnlyList<GraphNode>, Float2>? _onNodesContext; // multi-select node right-click
     private Action<GraphNode>? _onNodeDoubleClick;
+    private Action<GraphNode, string>? _onNodeRenamed;
     private DropWireHandler? _onDropWireEmpty;
     private Action<GraphGroup, IReadOnlyList<GraphNode>, Float2>? _onGroupMoved;
     private Action<GraphGroup, Float2, Float2>? _onGroupResized; // group, newPos, newSize
@@ -597,6 +604,8 @@ public sealed class NodeGraphBuilder
     /// <summary>Right-click while 2+ nodes are selected — host adds e.g. a "Create Group" item.</summary>
     public NodeGraphBuilder OnNodesContext(Action<IReadOnlyList<GraphNode>, Float2> handler) { _onNodesContext = handler; return this; }
     public NodeGraphBuilder OnNodeDoubleClick(Action<GraphNode> handler) { _onNodeDoubleClick = handler; return this; }
+    /// <summary>A <see cref="GraphNode.Renamable"/> node's title was edited inline. Host stores it and updates <see cref="GraphNode.Title"/>.</summary>
+    public NodeGraphBuilder OnNodeRenamed(Action<GraphNode, string> handler) { _onNodeRenamed = handler; return this; }
     /// <summary>Wire dragged from a port and released on empty canvas — host may open a filtered create menu.</summary>
     public NodeGraphBuilder OnDropWireInEmpty(DropWireHandler handler) { _onDropWireEmpty = handler; return this; }
 
@@ -658,8 +667,10 @@ public sealed class NodeGraphBuilder
         public string? ActiveSticky;                    // sticky being moved/resized
         public Float2 ResizeSize;                       // live size while resizing (graph space)
         public string? RenamingGroup;                   // group whose title is being edited
+        public string? RenamingNode;                    // node whose title is being edited
         public string? EditingSticky;                   // sticky whose text is being edited
-        public string RenameBuffer = "";                // shared text-edit buffer (group title / sticky body)
+        public string RenameBuffer = "";                // shared text-edit buffer (group title / node title / sticky body)
+        public bool Editing => RenamingGroup != null || RenamingNode != null || EditingSticky != null;
         public double EditStarted = double.NegativeInfinity; // when the current edit began, so its own click cannot commit it
         public string? ActiveWire;                      // EdgeKey of the wire whose control point is dragging
         public int ActivePoint;                         // control point index being dragged
@@ -731,6 +742,7 @@ public sealed class NodeGraphBuilder
                 throw new InvalidOperationException($"Two nodes share the id '{n.Id}'. Node ids have to be unique.");
         }
         st.SelNodes.RemoveWhere(nid => !byId.ContainsKey(nid));
+        if (st.RenamingNode != null && !byId.ContainsKey(st.RenamingNode)) st.RenamingNode = null;
 
         // Wire selection is resolved to the wires themselves once, so the paint pass never builds a key.
         HashSet<GraphConnection>? selectedWires = null;
@@ -777,7 +789,7 @@ public sealed class NodeGraphBuilder
         bool overGraph = _paper.IsElementHovered(handle.Data.ID)
                       && _paper.PointerPos.X >= st.ScreenX && _paper.PointerPos.X <= st.ScreenX + _width
                       && _paper.PointerPos.Y >= st.ScreenY && _paper.PointerPos.Y <= st.ScreenY + _height;
-        bool editing = st.RenamingGroup != null || st.EditingSticky != null;
+        bool editing = st.Editing;
         if (overGraph && _paper.IsPointerDown(PaperMouseBtn.Middle) && !editing)
         {
             st.PanX += _paper.PointerDelta.X;
@@ -1309,9 +1321,13 @@ public sealed class NodeGraphBuilder
                 }
                 if (spaceL > 0f) _paper.Box("lspace").Width(spaceL).Height(rowH).IsNotInteractable();
                 if (detail != Detail.Block && semi != null)
+                {
+                    bool renaming = st.RenamingNode == node.Id;
+                    string title = renaming ? st.RenameBuffer + (_paper.Pulse(1.1f) > 0.5f ? "|" : " ") : node.Title;
                     _paper.Box("title").Width(UnitValue.Stretch()).Height(rowH)
-                        .Text(node.Title, semi).FontSize(_titleFont)
-                        .TextColor(titleCol).Alignment(titleAlign).TextTruncate().IsNotInteractable();
+                        .Text(title, semi).FontSize(_titleFont)
+                        .TextColor(renaming ? _theme.Ink.C700 : titleCol).Alignment(titleAlign).TextTruncate().IsNotInteractable();
+                }
                 if (spaceR > 0f) _paper.Box("rspace").Width(spaceR).Height(rowH).IsNotInteractable();
 
                 if (node.HeaderOnly && detail == Detail.Full && font != null && node.Outputs.Count > 0)
@@ -1615,7 +1631,7 @@ public sealed class NodeGraphBuilder
         note.OnDragStart(st, (s, e) =>
         {
             if (_readOnly) return;
-            if (s.RenamingGroup != null || (s.EditingSticky != null && s.EditingSticky != sid)) CommitTextEdit(s);
+            if (s.RenamingGroup != null || s.RenamingNode != null || (s.EditingSticky != null && s.EditingSticky != sid)) CommitTextEdit(s);
             if (!s.SelStickies.Contains(sid)) SelectOnly(s, s.SelStickies, sid);
             s.Mode = DragMode.MoveSticky; s.ActiveSticky = sid; s.DragOffset = Float2.Zero; s.RawDrag = Float2.Zero;
         });
@@ -1633,7 +1649,7 @@ public sealed class NodeGraphBuilder
         note.OnDoubleClick(st, (s, e) =>
         {
             if (_readOnly) return;
-            s.RenamingGroup = null; s.EditingSticky = sid; s.RenameBuffer = sk.Text; s.EditStarted = _paper.Time;
+            s.RenamingGroup = null; s.RenamingNode = null; s.EditingSticky = sid; s.RenameBuffer = sk.Text; s.EditStarted = _paper.Time;
         });
         note.OnRightClick(st, (s, e) =>
         {
@@ -1714,7 +1730,7 @@ public sealed class NodeGraphBuilder
         title.OnDragStart(st, (s, e) =>
         {
             if (_readOnly) return;
-            if (s.RenamingGroup != null || s.EditingSticky != null) CommitTextEdit(s);
+            if (s.Editing) CommitTextEdit(s);
             if (!s.SelGroups.Contains(gid)) SelectOnlyGroup(s, g);
             s.Mode = DragMode.MoveGroup; s.ActiveGroup = gid; s.DragOffset = Float2.Zero; s.RawDrag = Float2.Zero;
         });
@@ -1733,7 +1749,7 @@ public sealed class NodeGraphBuilder
         title.OnDoubleClick(st, (s, e) =>
         {
             if (_readOnly) return;
-            s.RenamingGroup = gid; s.RenameBuffer = g.Title; s.EditStarted = _paper.Time;
+            s.RenamingNode = null; s.EditingSticky = null; s.RenamingGroup = gid; s.RenameBuffer = g.Title; s.EditStarted = _paper.Time;
         });
         title.OnRightClick(st, (s, e) =>
         {
@@ -1898,6 +1914,7 @@ public sealed class NodeGraphBuilder
         card.OnDragStart(st, (state, e) =>
         {
             if (_readOnly || node.Pinned) return;
+            if (state.Editing) CommitTextEdit(state);
             if (!state.SelNodes.Contains(node.Id)) SelectOnlyNode(state, node);
             state.Mode = DragMode.MoveNodes;
             state.DragOffset = Float2.Zero;
@@ -1938,7 +1955,24 @@ public sealed class NodeGraphBuilder
             else
                 _onNodeContext?.Invoke(node, pos);
         });
-        card.OnDoubleClick(st, (state, e) => _onNodeDoubleClick?.Invoke(node));
+        card.OnDoubleClick(st, (state, e) =>
+        {
+            if (node.Renamable && !_readOnly && !node.Folded && OnHeader(state, node, e.PointerPosition))
+            {
+                if (state.Editing) CommitTextEdit(state);
+                state.RenamingNode = node.Id; state.RenameBuffer = node.Title; state.EditStarted = _paper.Time;
+                return;
+            }
+            _onNodeDoubleClick?.Invoke(node);
+        });
+    }
+
+    // Whether a screen point lies on the node's header strip.
+    private bool OnHeader(GraphState st, GraphNode node, Float2 screen)
+    {
+        Float2 graph = ScreenToGraph(st, screen);
+        Float2 pos = EffectivePos(node, st);
+        return graph.Y >= pos.Y && graph.Y <= pos.Y + _headerH;
     }
 
     private void WireBackgroundEvents(ElementBuilder bg, GraphState st, Dictionary<string, NodeLayout> layouts)
@@ -2103,7 +2137,7 @@ public sealed class NodeGraphBuilder
         }
         else if (_paper.IsKeyPressed(PaperKey.Escape))
         {
-            st.Mode = DragMode.None; st.ConnNode = null; st.RenamingGroup = null; st.EditingSticky = null;
+            st.Mode = DragMode.None; st.ConnNode = null; st.RenamingGroup = null; st.RenamingNode = null; st.EditingSticky = null;
             if (!SelectionEmpty(st)) { ClearSelection(st); FireSelection(st); }
         }
         else if (!_hostShortcuts && Ctrl() && _paper.IsKeyPressed(PaperKey.A))
@@ -2121,7 +2155,7 @@ public sealed class NodeGraphBuilder
     private static void ClearSelection(GraphState st) { st.SelNodes.Clear(); st.SelEdges.Clear(); st.SelGroups.Clear(); st.SelStickies.Clear(); }
 
     // Self-contained inline text editor (avoids TextField focus plumbing): drains typed chars while active.
-    // Serves both group-title rename (single line, Enter commits) and sticky text (multi-line, Enter = newline).
+    // Serves group and node title renames (single line, Enter commits) and sticky text (multi-line, Enter = newline).
     private void HandleTextEdit(GraphState st)
     {
         bool sticky = st.EditingSticky != null;
@@ -2153,7 +2187,13 @@ public sealed class NodeGraphBuilder
             var sk = _stickies.FirstOrDefault(x => x.Id == st.EditingSticky);
             if (sk != null && st.RenameBuffer != sk.Text) _onStickyEdited?.Invoke(sk, st.RenameBuffer);
         }
-        st.RenamingGroup = null; st.EditingSticky = null;
+        else if (st.RenamingNode != null)
+        {
+            var n = _nodes.FirstOrDefault(x => x.Id == st.RenamingNode);
+            string t = st.RenameBuffer.Trim();
+            if (n != null && t.Length > 0 && t != n.Title) _onNodeRenamed?.Invoke(n, t);
+        }
+        st.RenamingGroup = null; st.RenamingNode = null; st.EditingSticky = null;
     }
 
     // ── selection helpers ──
@@ -2164,7 +2204,7 @@ public sealed class NodeGraphBuilder
     // it opens: without this the caret appears and the edit closes on the very same gesture.
     private void MaybeCommitEdit(GraphState st)
     {
-        if (st.RenamingGroup == null && st.EditingSticky == null) return;
+        if (!st.Editing) return;
         if (_paper.Time - st.EditStarted < 0.25) return;
         CommitTextEdit(st);
     }
