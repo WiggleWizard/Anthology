@@ -33,6 +33,10 @@ public static class NodeGraphPreview
         // Collapsed still has to fit its sockets, so a node with many ports folds to a taller strip.
         if (node.Folded) return Math.Max(metrics.HeaderHeight, Math.Max(left, right) * NodeGraphBuilder.CollapsedPortSpacing);
 
+        // A port on the header's edge takes no row.
+        if (node.HeaderPort(PortSide.Left) != null) left--;
+        if (node.HeaderPort(PortSide.Right) != null) right--;
+
         int rows = Math.Max(left, right);
         float body = rows > 0
             ? NodeGraphBuilder.BodyPadTop + rows * metrics.RowHeight + NodeGraphBuilder.BodyPadBottom

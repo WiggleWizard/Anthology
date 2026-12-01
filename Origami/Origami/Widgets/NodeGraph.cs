@@ -32,6 +32,15 @@ public enum WireStyle
 /// <summary>Port glyph. <see cref="Circle"/> = data socket; <see cref="Arrow"/> = execution/flow.</summary>
 public enum PortShape { Circle, Arrow }
 
+/// <summary>Where a node's title sits across its header.</summary>
+public enum NodeTitleAlignment
+{
+    /// <summary>After the icon, at the left of the header.</summary>
+    Left,
+    /// <summary>In the middle of the card, whatever the icon and chips beside it take.</summary>
+    Center,
+}
+
 /// <summary>An input or output socket on a <see cref="GraphNode"/>.</summary>
 public sealed class GraphPort
 {
@@ -57,6 +66,14 @@ public sealed class GraphPort
     /// or <see cref="ConnectionRequest.FromPlaceholder"/> set, for the host to turn into a real port.
     /// </summary>
     public bool IsPlaceholder;
+
+    /// <summary>
+    /// Puts the socket on the header's edge, level with the title, instead of in a row below it: the
+    /// execution in and out of a flow node. Only a Left or Right port can sit there, one per side; the
+    /// first such port on a side takes it and any other stays in the rows. A folded node already
+    /// spreads every port down its header, so the flag changes nothing there.
+    /// </summary>
+    public bool InHeader;
     public object? UserData;
 
     public GraphPort() { }
@@ -214,6 +231,21 @@ public sealed class GraphNode
     public bool Removable = true;
 
     internal bool HasBody => Rows.Count > 0 || Body != null && BodyHeight > 0f;
+
+    /// <summary>
+    /// The port drawn on the header's <paramref name="side"/> edge (Left or Right), or null. Only an
+    /// unfolded card has a header separate from its rows.
+    /// </summary>
+    internal GraphPort? HeaderPort(PortSide side)
+    {
+        if (Folded || Pill || Dot) return null;
+
+        foreach (var p in Inputs)
+            if (p.InHeader && (p.Side ?? PortSide.Left) == side) return p;
+        foreach (var p in Outputs)
+            if (p.InHeader && (p.Side ?? PortSide.Right) == side) return p;
+        return null;
+    }
 
     /// <summary>The height the body below the port rows takes, from its rows or from <see cref="BodyHeight"/>.</summary>
     internal float BodyExtent
@@ -422,6 +454,15 @@ public sealed class NodeGraphBuilder
     internal const float CollapsedPortSpacing = 15f;  // room per port down a folded node's edge
     private const float WireHitDist = 8f;      // wire click tolerance
 
+    // Header pieces, shared by the drawing and by the measuring that centres a title between them.
+    private const float HeaderPad = 10f;       // header inset on a side with no socket
+    private const float HeaderIconSize = 14f, HeaderIconGap = 7f;
+    private const float OutLabelGap = 6f;      // before a header-only node's output label
+    private const float BadgeGap = 6f;         // before each chip
+    private const float LoneBadgeSize = 20f;   // an icon-only chip
+    private const float ChipPadX = 5f, ChipIconSize = 10f, ChipIconGap = 4f;
+    private const float FoldSize = 14f, FoldGap = 5f;
+
     // Metrics cached from theme.Metrics each frame (see ReadMetrics). All graph-space; scaled by zoom.
     private float _headerH, _portRowH, _nodeRounding, _titleFont, _portFont, _portDotR;
     private float _gridSpacing, _wireThick, _minZoom, _maxZoom, _lodFull, _lodHeader;
@@ -458,6 +499,7 @@ public sealed class NodeGraphBuilder
     private bool _allowSelfConnections;
     private bool _arrows;
     private WireStyle _wireStyle = WireStyle.Straight;
+    private NodeTitleAlignment _titleAlignment = NodeTitleAlignment.Left;
     private bool _showMinimap;
     private float _minimapW = 190f, _minimapH = 120f;
 
@@ -530,6 +572,8 @@ public sealed class NodeGraphBuilder
     /// <summary>How wires are drawn: straight (the default) or as smooth curves. Clicking and marquee
     /// selection follow the drawn shape. Has no effect on <see cref="Arrows"/> graphs.</summary>
     public NodeGraphBuilder Wires(WireStyle style) { _wireStyle = style; return this; }
+    /// <summary>Where node titles sit across their headers: at the left (the default) or centred on the card.</summary>
+    public NodeGraphBuilder TitleAlignment(NodeTitleAlignment alignment) { _titleAlignment = alignment; return this; }
     /// <summary>Show a minimap in the corner. Click or drag it to move the view.</summary>
     public NodeGraphBuilder Minimap(bool show = true, float width = 190f, float height = 120f)
     { _showMinimap = show; _minimapW = width; _minimapH = height; return this; }
@@ -1137,7 +1181,23 @@ public sealed class NodeGraphBuilder
             return new NodeLayout { Node = n, Pos = pos, W = w, H = h, LeftCount = left.Count, RightCount = right.Count, Ports = folded };
         }
 
-        var ports = new List<PortSlot>(left.Count + right.Count + top.Count + bottom.Count);
+        // Header ports leave the rows and sit level with the title. They go after every other slot, so
+        // the left-then-right order the rows read by index still holds.
+        float headerMid = pos.Y + _headerH * 0.5f;
+        var headerSlots = new List<PortSlot>(2);
+        TakeHeaderPort(left, n.HeaderPort(PortSide.Left), PortSide.Left, pos.X);
+        TakeHeaderPort(right, n.HeaderPort(PortSide.Right), PortSide.Right, pos.X + w);
+
+        void TakeHeaderPort(List<(GraphPort p, bool o)> bucket, GraphPort? port, PortSide side, float x)
+        {
+            if (port == null) return;
+            int k = bucket.FindIndex(e => e.p == port);
+            if (k < 0) return;
+            headerSlots.Add(Slot(bucket[k], side, new Float2(x, headerMid)));
+            bucket.RemoveAt(k);
+        }
+
+        var ports = new List<PortSlot>(left.Count + right.Count + top.Count + bottom.Count + headerSlots.Count);
         for (int i = 0; i < left.Count; i++)
             ports.Add(Slot(left[i], PortSide.Left, new Float2(pos.X, pos.Y + _headerH + BodyPadTop + (i + 0.5f) * _portRowH)));
         for (int i = 0; i < right.Count; i++)
@@ -1146,6 +1206,7 @@ public sealed class NodeGraphBuilder
             ports.Add(Slot(top[i], PortSide.Top, new Float2(pos.X + (i + 0.5f) * (w / top.Count), pos.Y)));
         for (int i = 0; i < bottom.Count; i++)
             ports.Add(Slot(bottom[i], PortSide.Bottom, new Float2(pos.X + (i + 0.5f) * (w / bottom.Count), pos.Y + h)));
+        ports.AddRange(headerSlots);
 
         return new NodeLayout { Node = n, Pos = pos, W = w, H = h, LeftCount = left.Count, RightCount = right.Count, Ports = ports };
     }
@@ -1215,25 +1276,46 @@ public sealed class NodeGraphBuilder
             // everything in it is as tall as the header is and centres on it.
             float rowH = folded ? h : headerH;
 
-            using (header.Padding(10f, 10f, 0, 0).Enter())
+            // A socket on the header's edge pushes the content in on that side, clear of its glyph.
+            float padL = HeaderPad, padR = HeaderPad;
+            if (node.HeaderPort(PortSide.Left) != null) padL = PortLabelPadX;
+            if (node.HeaderPort(PortSide.Right) != null) padR = PortLabelPadX;
+
+            // A centred title has the same room on both sides of it: whichever side holds less gets a
+            // spacer making up the difference, so the title centres on the card and still truncates
+            // before it reaches a chip.
+            float spaceL = 0f, spaceR = 0f;
+            TextAlignment titleAlign = TextAlignment.MiddleLeft;
+            if (_titleAlignment == NodeTitleAlignment.Center && detail != Detail.Block)
+            {
+                titleAlign = TextAlignment.MiddleCenter;
+                float lead = padL + HeaderLeadWidth(node, detail);
+                float trail = padR + HeaderTrailWidth(node, detail, font);
+                spaceL = Math.Max(0f, trail - lead);
+                spaceR = Math.Max(0f, lead - trail);
+            }
+
+            using (header.Padding(padL, padR, 0, 0).Enter())
             {
                 if (node.Icon != null && detail != Detail.Block)
                 {
-                    var icon = node.Icon; float isz = 14f;
-                    using (_paper.Box("icon").Width(isz).Height(rowH).Margin(0, 7f, 0, 0).IsNotInteractable().Enter())
+                    var icon = node.Icon; float isz = HeaderIconSize;
+                    using (_paper.Box("icon").Width(isz).Height(rowH).Margin(0, HeaderIconGap, 0, 0).IsNotInteractable().Enter())
                         _paper.Draw((canvas, rr) =>
                         {
                             float ix = (float)(rr.Min.X + (rr.Size.X - isz) * 0.5f), iy = (float)(rr.Min.Y + (rr.Size.Y - isz) * 0.5f);
                             icon.Draw(canvas, new Rect(ix, iy, ix + isz, iy + isz), accent);
                         });
                 }
+                if (spaceL > 0f) _paper.Box("lspace").Width(spaceL).Height(rowH).IsNotInteractable();
                 if (detail != Detail.Block && semi != null)
                     _paper.Box("title").Width(UnitValue.Stretch()).Height(rowH)
                         .Text(node.Title, semi).FontSize(_titleFont)
-                        .TextColor(titleCol).Alignment(TextAlignment.MiddleLeft).TextTruncate().IsNotInteractable();
+                        .TextColor(titleCol).Alignment(titleAlign).TextTruncate().IsNotInteractable();
+                if (spaceR > 0f) _paper.Box("rspace").Width(spaceR).Height(rowH).IsNotInteractable();
 
                 if (node.HeaderOnly && detail == Detail.Full && font != null && node.Outputs.Count > 0)
-                    _paper.Box("outlabel").Width(UnitValue.Auto).Height(rowH).Margin(6f, 0, 0, 0)
+                    _paper.Box("outlabel").Width(UnitValue.Auto).Height(rowH).Margin(OutLabelGap, 0, 0, 0)
                         .Text(node.Outputs[0].Label, font).FontSize(_portFont)
                         .TextColor(portLabelCol).Alignment(TextAlignment.MiddleRight).IsNotInteractable();
 
@@ -1320,6 +1402,42 @@ public sealed class NodeGraphBuilder
         }
     }
 
+    // What sits left of the title in the header, padding aside.
+    private static float HeaderLeadWidth(GraphNode node, Detail detail)
+    {
+        if (node.Icon == null || detail == Detail.Block) return 0f;
+        return HeaderIconSize + HeaderIconGap;
+    }
+
+    // What sits right of the title in the header, padding aside: the same pieces DrawNode adds there.
+    private float HeaderTrailWidth(GraphNode node, Detail detail, FontFile? font)
+    {
+        if (detail != Detail.Full) return 0f;
+
+        float width = 0f;
+        if (node.HeaderOnly && font != null && node.Outputs.Count > 0)
+            width += OutLabelGap + _paper.MeasureText(node.Outputs[0].Label, _portFont, font).X;
+        if (node.Badge != null) width += BadgeWidth(node.Badge, font);
+        foreach (var badge in node.Badges) width += BadgeWidth(badge, font);
+        if (node.Collapsible) width += FoldGap + FoldSize;
+        return width;
+    }
+
+    // The room DrawBadge takes for a chip, its gap before it included.
+    private float BadgeWidth(GraphBadge badge, FontFile? font)
+    {
+        if (badge.Icon != null && badge.Text.Length == 0) return BadgeGap + LoneBadgeSize;
+
+        float width = BadgeGap + ChipPadX * 2f;
+        if (badge.Icon != null) width += ChipIconSize;
+        if (badge.Text.Length > 0 && font != null)
+        {
+            if (badge.Icon != null) width += ChipIconGap;
+            width += _paper.MeasureText(badge.Text, _portFont * 0.92f, font).X;
+        }
+        return width;
+    }
+
     // A chip at the right of the header: a live value, a state, or a problem with the detail on hover.
     private void DrawBadge(GraphBadge badge, string id, float headerH, Color accent, Color titleCol, FontFile? font)
     {
@@ -1329,8 +1447,8 @@ public sealed class NodeGraphBuilder
         // beside a labelled chip, loud enough to be seen.
         if (badge.Icon is { } lone && badge.Text.Length == 0)
         {
-            const float size = 20f;
-            var mark = _paper.Box(id).Width(size).Height(size).Margin(6f, 0, UnitValue.Stretch(), UnitValue.Stretch());
+            const float size = LoneBadgeSize;
+            var mark = _paper.Box(id).Width(size).Height(size).Margin(BadgeGap, 0, UnitValue.Stretch(), UnitValue.Stretch());
             if (badge.Content != null) mark.Tooltip(badge.Content);
             else if (!string.IsNullOrEmpty(badge.Tooltip)) mark.Tooltip(badge.Tooltip!);
 
@@ -1341,18 +1459,18 @@ public sealed class NodeGraphBuilder
 
         float h = headerH - 10f;
         var chip = _paper.Row(id)
-            .Height(h).Margin(6f, 0, UnitValue.Stretch(), UnitValue.Stretch())
+            .Height(h).Margin(BadgeGap, 0, UnitValue.Stretch(), UnitValue.Stretch())
             .Rounded(_theme.Metrics.SmallRounding)
             .BackgroundColor(WithA(fill, 55))
             .BorderColor(WithA(fill, 150)).BorderWidth(1f);
         if (badge.Content != null) chip.Tooltip(badge.Content);
         else if (!string.IsNullOrEmpty(badge.Tooltip)) chip.Tooltip(badge.Tooltip!);
 
-        using (chip.Padding(5f, 5f, 0, 0).Enter())
+        using (chip.Padding(ChipPadX, ChipPadX, 0, 0).Enter())
         {
             if (badge.Icon is { } icon)
             {
-                float isz = 10f;
+                float isz = ChipIconSize;
                 using (_paper.Box(id + "icon").Width(isz).Height(UnitValue.Percentage(100)).IsNotInteractable().Enter())
                     _paper.Draw((canvas, rr) =>
                     {
@@ -1363,7 +1481,7 @@ public sealed class NodeGraphBuilder
 
             if (badge.Text.Length > 0 && font != null)
                 _paper.Box(id + "text").Height(UnitValue.Percentage(100))
-                    .Margin(badge.Icon != null ? 4f : 0, 0, 0, 0)
+                    .Margin(badge.Icon != null ? ChipIconGap : 0, 0, 0, 0)
                     .Text(badge.Text, font).FontSize(_portFont * 0.92f)
                     .TextColor(titleCol).Alignment(TextAlignment.MiddleCenter).IsNotInteractable();
         }
@@ -1372,10 +1490,10 @@ public sealed class NodeGraphBuilder
     // The fold chevron. The host owns the flag, so the widget only reports the click.
     private void DrawCollapseToggle(GraphNode node, GraphState st, float headerH, Color iconCol)
     {
-        float size = 14f;
+        float size = FoldSize;
         bool collapsed = node.Collapsed;
         var toggle = _paper.Box("fold")
-            .Width(size).Height(headerH).Margin(5f, 0, 0, 0)
+            .Width(size).Height(headerH).Margin(FoldGap, 0, 0, 0)
             .Cursor(PaperCursor.Pointer)
             .Tooltip(collapsed ? "Expand" : "Collapse");
         toggle.OnClick(st, (state, e) => _onToggleCollapsed?.Invoke(node));
